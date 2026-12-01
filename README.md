@@ -264,12 +264,12 @@ reach the caller as DISP_E_EXCEPTION.
 A `.winmd` describes the Windows ABI, and the format has no way to say that a
 library compiled for Linux or macOS differs. They do differ:
 
-| | Windows (.winmd) | DXC off Windows | MiniCOM off Windows |
-|---|---|---|---|
-| `BOOL` | 4-byte `int` | 1-byte `bool` | `long` (8 bytes) |
-| `LONG`, `ULONG` | 4 bytes | `long` (8 bytes) | `int` (4 bytes) |
-| `BSTR` | OLEAUT32 | 4-byte length prefix, `malloc`/`free` | `wcsdup`'d string, `free`, `wcslen` |
-| `wchar_t` | UTF-16 | UTF-32 | UTF-32 |
+| | Windows (.winmd) | DXC off Windows, releases so far | DXC off Windows, since [#9149](https://github.com/microsoft/DirectXShaderCompiler/pull/9149) | MiniCOM off Windows |
+|---|---|---|---|---|
+| `BOOL` | 4-byte `int` | 1-byte `bool` | 4 bytes | `long` (8 bytes) |
+| `LONG`, `ULONG` | 4 bytes | `long` (8 bytes) | 4 bytes | `int` (4 bytes) |
+| `BSTR` | OLEAUT32 | 4-byte length prefix, `malloc`/`free` | the same | `wcsdup`'d string, `free`, `wcslen` |
+| `wchar_t` | UTF-16 | UTF-32 | UTF-32 | UTF-32 |
 
 So winmd2py generates ABI-neutral bindings, and you declare how the library
 built for Linux and macOS differs with
@@ -291,7 +291,7 @@ truth, and `use_abi()` keeps the Windows ABI, unless the `Abi` was made with
   allocated. With `library`, it is the fallback for what the library doesn't
   export; alone, it is used outright.
 
-DXC's, which `portacom_dxc.ABI` declares for you:
+DXC's legacy one, which `portacom_dxc.LEGACY_ABI` declares for you:
 
 ```python
 import ctypes, portacom
@@ -299,7 +299,7 @@ import ctypes, portacom
 portacom.use_abi(
     "dxc_bindings",  # the generated package, or a namespace
     portacom.Abi(
-        "dxc",
+        "dxc-legacy",
         typedefs={"BOOL": ctypes.c_bool},
         overrides={  # ULONG, in WinAdapter.h's ISequentialStream
             "ISequentialStream.Read.cb": ctypes.c_ulong,
@@ -320,12 +320,16 @@ in favour of the Windows BSTR and SAFEARRAY layouts, likely for AppAPI 7
 
 Without the right declaration, DXC's `IsFullPDB()` on Linux returns values like
 `0x721d1c01` instead of `1`. Only what a library exports can be detected
-(`library=`); the widths of `BOOL` and `LONG` must be declared, because neither
-DXC nor MiniCOM exports anything that tells. DXC has open PRs that make
-`BOOL` and `LONG` match Windows
-([#6856](https://github.com/microsoft/DirectXShaderCompiler/pull/6856),
-[#8431](https://github.com/microsoft/DirectXShaderCompiler/pull/8431)), after
-which later DXC versions may need `portacom.WINDOWS`. MiniCOM keeps `BOOL` as
+(`library=`); the widths of `BOOL` and `LONG` must be declared, because
+neither library's exports tell. DXC made them match Windows in
+[#9149](https://github.com/microsoft/DirectXShaderCompiler/pull/9149), not yet
+released, so builds that include it need `portacom_dxc.CURRENT_ABI`: no `typedefs`
+or `overrides`, and the same allocator. `portacom_dxc` picks between the two
+when it is imported, from the commit count that the DXC it would load reports
+through `IDxcVersionInfo2` (5626 and later is `CURRENT_ABI`), as that call
+passes only `UINT32` and `char*`; set `PORTACOM_DXC_ABI` to `legacy` or
+`current` to choose, and `DXC_LIBRARY` rather than `load(path)` to point it at
+a library it wouldn't find first. MiniCOM keeps `BOOL` as
 `long` by design: its `#import`-generated `.tlh` headers, which it also builds
 on other platforms, spell IDL `BOOL` and `long` as C++ `long`, so a narrower
 typedef would split clients from servers

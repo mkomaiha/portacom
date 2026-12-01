@@ -16,29 +16,32 @@ portacom_dxc.ABI, how DXC built off Windows differs from the Windows ABI.
 The library is found from $DXC_LIBRARY, then the system's library search
 (dxcompiler.dll, libdxcompiler.so, libdxcompiler.dylib), then the Vulkan SDK
 ($VULKAN_SDK) and the Windows SDK; or call load("/path/to/library").
+
+Off Windows, DXC changed its ABI in microsoft/DirectXShaderCompiler#9149
+(BOOL, LONG and ULONG became 32 bits).  Importing portacom_dxc asks the DXC
+that it would load for its commit count and picks LEGACY_ABI or CURRENT_ABI;
+set $PORTACOM_DXC_ABI to "legacy" or "current" to choose, and $DXC_LIBRARY
+(rather than load(path)) when the library is not the one found by default.
 """
 
 import ctypes
 import glob
 import os
 import sys
+import uuid
 
 import portacom
 from portacom import COMError, ComObject
 
-# DXC off Windows (include/dxc/WinAdapter.h): BOOL is C++ bool (1 byte), and
-# LONG/ULONG are long (8 bytes on 64-bit Linux and macOS) where the metadata
-# says Int32/UInt32 without a typedef name.  DXC's own headers use LONG/ULONG
-# only for AddRef/Release (read as 32 bits, which is harmless: the count is in
-# the low half of the register); the overrides are WinAdapter's
-# ISequentialStream, which the bindings include for IDxcLibrary's IStream.
-# BSTRs and task memory are the Windows layout on malloc/free, which is the
-# default allocator.  libdxcompiler exports only DxcCreateInstance(2), so
-# none of this can be detected.  Upstream PRs (#6856, #8431) would make BOOL
-# and LONG match Windows, so later DXC versions may need ABI = WINDOWS.  On
-# Windows DXC follows the metadata, and use_abi() binds WINDOWS there.
-ABI = portacom.Abi(
-    "dxc",
+# DXC off Windows in every release so far (include/dxc/WinAdapter.h):
+# BOOL is C++ bool (1 byte), and LONG/ULONG are long (8 bytes on 64-bit Linux
+# and macOS) where the metadata says Int32/UInt32 without a typedef name.
+# DXC's own headers use LONG/ULONG only for AddRef/Release (read as 32 bits,
+# which is harmless: the count is in the low half of the register); the
+# overrides are WinAdapter's ISequentialStream, which the bindings include
+# for IDxcLibrary's IStream.
+LEGACY_ABI = portacom.Abi(
+    "dxc-legacy",
     typedefs={"BOOL": ctypes.c_bool},
     overrides={
         "ISequentialStream.Read.cb": ctypes.c_ulong,
@@ -47,13 +50,92 @@ ABI = portacom.Abi(
         "ISequentialStream.Write.pcbWritten": portacom.Ptr(ctypes.c_ulong),
     },
 )
-portacom.use_abi("portacom_dxc._bindings", ABI)
 
-from ._bindings.Windows.Win32.Graphics.Direct3D import Dxc as dxc  # noqa: E402
+# DXC off Windows since microsoft/DirectXShaderCompiler#9149, which takes the
+# Windows types from DirectX-Headers: BOOL, LONG and ULONG are 32 bits, as the
+# metadata says.  Only the allocator still differs from Windows.
+CURRENT_ABI = portacom.Abi("dxc")
+
+# In both, BSTRs and task memory are the Windows layout on malloc/free, which
+# is the default allocator.  On Windows DXC follows the metadata, and
+# use_abi() binds WINDOWS there.
+
+# git rev-list --count of #9149's merge commit, which IDxcVersionInfo2 reports
+# for every build from git (release builds included); v1.9.2609 is 5512
+_CURRENT_ABI_COMMIT_COUNT = 5626
+_CLSID_DxcCompiler = uuid.UUID("73e22d93-e6ce-47f3-b5bf-f0664f39c1b0").bytes_le
+_IID_IDxcVersionInfo2 = uuid.UUID("fb6904c4-42f0-4b62-9c46-983af7da7c83").bytes_le
+_ABI_NAMES = {"legacy": LEGACY_ABI, "current": CURRENT_ABI}
+
+
+def _commit_count(library):
+    """DXC's commit count, through raw vtable calls rather than the bindings:
+    DxcCreateInstance and IDxcVersionInfo2::GetCommitInfo only pass GUIDs,
+    UINT32 and char*, which are the same under both ABIs."""
+    create = library.DxcCreateInstance
+    create.restype = ctypes.c_int32
+    create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    obj = ctypes.c_void_p()
+    if create(_CLSID_DxcCompiler, _IID_IDxcVersionInfo2, ctypes.byref(obj)) < 0 or not obj:
+        return None
+    vtable = ctypes.cast(
+        ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p)).contents.value, ctypes.POINTER(ctypes.c_void_p)
+    )
+    try:
+        commit_info = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p)
+        )(vtable[5])
+        count, commit = ctypes.c_uint32(), ctypes.c_void_p()
+        if commit_info(obj, ctypes.byref(count), ctypes.byref(commit)) < 0:
+            return None
+        if commit:
+            _libc_free(commit)  # CoTaskMemFree is free() in DXC off Windows
+        return count.value or None  # 0: built without git, so unknown
+    finally:
+        ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(vtable[2])(obj)  # Release
+
+
+def _libc_free(pointer):
+    free = ctypes.CDLL(None).free
+    free.argtypes = [ctypes.c_void_p]
+    free(pointer)
+
+
+def _abi_of(library):
+    """The ABI that a loaded DXC was built with off Windows, or None if unknown."""
+    try:
+        count = _commit_count(library)
+    except AttributeError:  # not DXC: no DxcCreateInstance
+        return None
+    if count is None:
+        return None
+    return CURRENT_ABI if count >= _CURRENT_ABI_COMMIT_COUNT else LEGACY_ABI
+
+
+def _select_abi():
+    """$PORTACOM_DXC_ABI ("legacy" or "current"), else the ABI of the DXC that
+    load() would find, else LEGACY_ABI, which every DXC release so far uses."""
+    name = os.environ.get("PORTACOM_DXC_ABI")
+    if name:
+        if name not in _ABI_NAMES:
+            raise ValueError(f"PORTACOM_DXC_ABI must be one of {', '.join(_ABI_NAMES)}, not {name!r}")
+        return _ABI_NAMES[name]
+    if portacom.NATIVE_COM:
+        return CURRENT_ABI  # use_abi() binds WINDOWS
+    for candidate in _candidates():
+        try:
+            library = portacom.load_library("dxcompiler.dll") if candidate is None else _open(candidate)
+        except OSError:
+            continue
+        return _abi_of(library) or LEGACY_ABI  # the first one that loads is the one load() uses
+    return LEGACY_ABI
+
 
 __version__ = "0.1.0"
 __all__ = [
     "ABI",
+    "LEGACY_ABI",
+    "CURRENT_ABI",
     "dxc",
     "load",
     "windows_sdk_libraries",
@@ -100,12 +182,28 @@ def _open(path):
     return ctypes.WinDLL(str(path)) if portacom.NATIVE_COM else ctypes.CDLL(str(path))
 
 
+# The bindings' types are fixed when they are imported, so the ABI is chosen
+# from the DXC that load() would find, before importing them.
+ABI = _select_abi()
+portacom.use_abi("portacom_dxc._bindings", ABI)
+
+from ._bindings.Windows.Win32.Graphics.Direct3D import Dxc as dxc  # noqa: E402
+
+
 def load(path=None):
     """Load DXC (from path, or found as described above); returns the path or name used.
-    Loading another library later switches to it."""
+    Loading another library later switches to it, if it was built with the same ABI."""
     global _loaded
     if path is not None:
-        portacom.register_library("dxcompiler.dll", _open(path))  # registered only once it loads
+        library = _open(path)
+        found = None if portacom.NATIVE_COM or os.environ.get("PORTACOM_DXC_ABI") else _abi_of(library)
+        if found is not None and found is not ABI:
+            name = next(key for key, abi in _ABI_NAMES.items() if abi is found)
+            raise RuntimeError(
+                f"{path} was built with {found!r}, but portacom_dxc was imported with {ABI!r}; "
+                f"set DXC_LIBRARY={path} or PORTACOM_DXC_ABI={name} before importing portacom_dxc"
+            )
+        portacom.register_library("dxcompiler.dll", library)  # registered only once it loads
         _loaded = str(path)
         return _loaded
     if _loaded is not None:

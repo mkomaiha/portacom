@@ -8,6 +8,15 @@ All notable changes to portacom, winmd2py and portacom-dxc. The format follows
 
 ### Added
 
+- portacom-dxc: `CURRENT_ABI`, for DXC built after
+  microsoft/DirectXShaderCompiler#9149, where `BOOL`, `LONG` and `ULONG` are
+  32 bits off Windows as in the metadata, and `LEGACY_ABI` for earlier DXC
+  (every release so far). Importing `portacom_dxc` picks one from
+  the commit count of the DXC it would load; `PORTACOM_DXC_ABI` overrides it,
+  and `load(path)` raises if the library was built with the other ABI. With
+  the old 1-byte `BOOL`, a newer DXC writes 4 bytes into the 1-byte `BOOL*`
+  out-parameter of `IDxcBlobEncoding::GetEncoding`.
+
 - `tests/test_reader_reference.py` cross-checks winmd2py's reader against the
   `winmd` package (py-winmd) on every type of `Windows.Win32.winmd`; `winmd`
   is a test dependency only.

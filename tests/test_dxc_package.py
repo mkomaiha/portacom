@@ -1,5 +1,7 @@
 """portacom-dxc: the pre-generated bindings and the compile API."""
 
+import os
+
 import portacom
 import pytest
 from conftest import dxc_library
@@ -52,8 +54,9 @@ def test_include_directories_and_callable(dxc, tmp_path):
     assert seen and seen[0].endswith("a.hlsli")
 
 
-def test_abi_reads_stream_counts_as_long(dxc):
-    """DXC's ULONG is 8 bytes off Windows: IStream.Read's counts go through ABI's overrides."""
+def test_abi_reads_stream_counts(dxc):
+    """DXC's ULONG is 8 bytes off Windows before #9149: IStream.Read's counts go through
+    LEGACY_ABI's overrides, and are 32 bits on Windows and with CURRENT_ABI."""
     import ctypes
     import sys
 
@@ -62,7 +65,8 @@ def test_abi_reads_stream_counts_as_long(dxc):
     utils = api.DxcCreateInstance(api.CLSID_DxcUtils, api.IDxcUtils)
     library = api.DxcCreateInstance(api.CLSID_DxcLibrary, api.IDxcLibrary)
     stream = library.CreateStreamFromBlobReadOnly(utils.CreateBlob(b"hello world", api.DXC_CP_UTF8))
-    expected = ctypes.c_uint32 if sys.platform == "win32" else ctypes.c_ulong
+    legacy = sys.platform != "win32" and dxc.ABI is dxc.LEGACY_ABI
+    expected = ctypes.c_ulong if legacy else ctypes.c_uint32
     assert type(stream).Read.signature().argtypes[1] is expected
     buffer, count = ctypes.create_string_buffer(16), expected(0)
     assert stream.raw.Read(buffer, 5, ctypes.byref(count)) == 0
@@ -77,6 +81,26 @@ def test_version(dxc):
     major, minor, count, commit = dxc.version()
     assert major >= 1 and minor >= 0
     assert commit is None or (len(commit) >= 7 and int(commit, 16) >= 0), commit
+
+
+def test_abi_matches_commit_count(dxc):
+    # off Windows, the ABI is picked from the commit count of the DXC found at import
+    _, _, count, _ = dxc.version()
+    if portacom.NATIVE_COM or not count or os.environ.get("PORTACOM_DXC_ABI"):
+        pytest.skip("the ABI is not picked from the commit count here")
+    expected = dxc.CURRENT_ABI if count >= dxc._CURRENT_ABI_COMMIT_COUNT else dxc.LEGACY_ABI
+    assert dxc.ABI is expected
+    assert dxc._abi_of(portacom.load_library("dxcompiler.dll")) is expected
+
+
+def test_abi_from_environment(dxc, monkeypatch):
+    monkeypatch.setenv("PORTACOM_DXC_ABI", "current")
+    assert dxc._select_abi() is dxc.CURRENT_ABI
+    monkeypatch.setenv("PORTACOM_DXC_ABI", "legacy")
+    assert dxc._select_abi() is dxc.LEGACY_ABI
+    monkeypatch.setenv("PORTACOM_DXC_ABI", "windows")
+    with pytest.raises(ValueError, match="legacy, current"):
+        dxc._select_abi()
 
 
 def test_load_switches_library_and_skips_bad_candidates(dxc, tmp_path, monkeypatch):

@@ -124,9 +124,12 @@ def test_dxc_allocated_memory(dxc, tools):
     for _ in range(1000):
         assert pdbutils.GetEntryPoint() == "main"
 
-    # BOOL: 1 byte in DXC off Windows, so the dxc ABI reads it as c_bool
+    # BOOL: 1 byte in DXC off Windows before microsoft/DirectXShaderCompiler#9149
+    # (LEGACY_ABI reads it as c_bool), 32 bits since, as the metadata says
+    import portacom_dxc
+
     full = pdbutils.IsFullPDB()
-    if sys.platform == "win32":
+    if sys.platform == "win32" or portacom_dxc.ABI is portacom_dxc.CURRENT_ABI:
         assert full in (0, 1)
     else:
         assert full is True or full is False, hex(full)
